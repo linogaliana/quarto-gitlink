@@ -1,13 +1,14 @@
---- @module skylighting-typst-fix
+--- @module "skylighting-typst-fix"
 --- @license MIT
 --- @copyright 2026 Mickaël Canouil
 --- @author Mickaël Canouil
 --- @brief Typst skylighting styling override and inline code background.
---- Pandoc 3.8+ generates correct token colours and bgcolor from the theme,
---- but the generated Skylighting block lacks styling properties (width, inset,
---- radius, stroke) and ignores its own fill parameter. This module overrides
---- the Skylighting function with better block styling and adds inline code
---- background support for Typst output.
+--- This module redefines the Skylighting function to draw code annotation
+--- markers, and adds inline code background support for Typst output.
+--- Quarto patches the block styling of its own Skylighting function since
+--- 1.9.27 (https://github.com/quarto-dev/quarto-cli/issues/14126), but the
+--- redefinition replaces that function, so it carries the block styling
+--- (width, inset, radius, stroke) and honours its fill parameter itself.
 
 local _wrapper_prefix = 'code-window'
 
@@ -18,10 +19,9 @@ local function set_wrapper(prefix)
   _wrapper_prefix = prefix
 end
 
---- Build a Skylighting override with improved block styling.
---- Pandoc 3.8+ generates correct bgcolor but the block call lacks width,
---- inset, radius, and stroke properties. The fill parameter is also ignored.
---- This override fixes both issues.
+--- Build a Skylighting override that draws annotation markers.
+--- It replaces Quarto's patched function, so it sets the block width, inset,
+--- radius and stroke itself, and honours its fill parameter.
 --- @return string|nil Typst #let Skylighting(...) definition, or nil
 local function build_skylighting_override()
   local hm = PANDOC_WRITER_OPTIONS and PANDOC_WRITER_OPTIONS.highlight_method
@@ -39,13 +39,15 @@ local function build_skylighting_override()
   start: 1,
   sourcelines,
 ) = {
-  let bgcolor = if fill != none { fill } else { rgb("%s") }
   let has-gutter = start + sourcelines.len() > 999
 
   context {
+    let theme-fill = (_cw-theme-defaults + _cw-theme.get()).fill
+    let bgcolor = if theme-fill != auto { theme-fill } else if fill != none { fill } else { rgb("%s") }
     let _page-bg = _cw-page-bg()
     let _fg = _cw-fg(_page-bg)
     let _border-colour = color.mix((_fg, 15%%), (_page-bg, 85%%))
+    let in-window = _cw-in-window.get()
     let annot-data = _cw-annotations.get()
     let blocks = []
     let lnum = start - 1
@@ -95,9 +97,9 @@ local function build_skylighting_override()
     block(
       fill: bgcolor,
       width: 100%%,
-      inset: 8pt,
-      radius: 2pt,
-      stroke: 0.5pt + _border-colour,
+      inset: _cw-body-inset.get(),
+      radius: if in-window { 0pt } else { 2pt },
+      stroke: if in-window { none } else { 0.5pt + _border-colour },
       blocks,
     )
   }
@@ -155,44 +157,35 @@ local function build_raw_line_annotation_rule()
 ]==], circled, circled)
 end
 
+--- Shape of the box that holds inline code, after its fill.
+local _inline_box_style = 'inset: (x: 3pt, y: 0pt), outset: (y: 3pt), '
+    .. 'radius: 2pt, stroke: none)['
+
 --- Process inline Code for Typst format.
---- Renders the Code element through Pandoc's Typst writer to get syntax-
---- highlighted output, then wraps it in a box with the theme background colour.
+--- Puts the Code element in a box that carries the theme background colour.
+--- The element itself stays in the document, so Pandoc highlights it and
+--- writes the token definitions for it.
 --- @param el pandoc.Code Inline code element
---- @return pandoc.RawInline|pandoc.Code Transformed or original element
+--- @return pandoc.Inlines The boxed code
 local function process_typst_inline(el)
   local hm = PANDOC_WRITER_OPTIONS and PANDOC_WRITER_OPTIONS.highlight_method
-  local bg_fill = nil
-  local write_opts = nil
+  local bg = hm and hm['background-color']
+  local opening, closing
 
-  if hm then
-    local bg = hm['background-color']
-    if bg and type(bg) == 'string' then
-      bg_fill = string.format('rgb("%s")', bg)
-    end
-    write_opts = pandoc.WriterOptions({
-      highlight_method = hm,
-    })
-  end
-
-  local rendered = pandoc.write(pandoc.Pandoc({ pandoc.Plain({ el }) }), 'typst', write_opts)
-  rendered = rendered:gsub('%s+$', '')
-  if rendered == '' then return el end
-
-  local typst_code
-  if bg_fill then
-    typst_code = string.format(
-      '#box(fill: %s, inset: (x: 3pt, y: 0pt), outset: (y: 3pt), radius: 2pt, stroke: none)[%s]',
-      bg_fill, rendered)
+  if type(bg) == 'string' then
+    opening = string.format('#box(fill: rgb("%s"), ', bg) .. _inline_box_style
+    closing = ']'
   else
-    typst_code = string.format(
-      '#context { let _bg = _cw-page-bg(); let _f = _cw-fg(_bg); '
-      .. 'box(fill: color.mix((_f, 10%%), (_bg, 90%%)), '
-      .. 'inset: (x: 3pt, y: 0pt), outset: (y: 3pt), radius: 2pt, stroke: none)[%s] }',
-      rendered)
+    opening = '#context { let _bg = _cw-page-bg(); let _f = _cw-fg(_bg); '
+      .. 'box(fill: color.mix((_f, 10%), (_bg, 90%)), ' .. _inline_box_style
+    closing = '] }'
   end
 
-  return pandoc.RawInline('typst', typst_code)
+  return pandoc.Inlines({
+    pandoc.RawInline('typst', opening),
+    el,
+    pandoc.RawInline('typst', closing),
+  })
 end
 
 --- Inject Skylighting override at the start of the document.
@@ -228,59 +221,16 @@ function Pandoc(doc)
   return doc
 end
 
---- Check if a Div is a Quarto title scaffold (inline-only content).
---- NOTE: relies on Quarto's internal `__quarto_custom_scaffold` attribute,
---- which is not part of the public API and may change without notice.
---- @param div pandoc.Div
---- @return boolean
-local function is_title_scaffold(div)
-  if div.attributes['__quarto_custom_scaffold'] ~= 'true' then
-    return false
-  end
-  for _, child in ipairs(div.content) do
-    if child.t ~= 'Plain' and child.t ~= 'Para' then
-      return false
-    end
-  end
-  return true
-end
-
---- Walk the document tree and convert inline Code to RawInline with
---- background styling. Code in title scaffolds is converted to plain
---- Typst backtick code to avoid Skylighting tokens with inner quotes
---- that would break the string parameter Quarto generates.
---- The typst-title-fix post-quarto filter then evaluates the string
---- as markup so the backtick code renders with proper inline styling.
+--- Walk the document tree and box inline Code with background styling.
+--- The extension contributes the pass once, so it sees each Code element
+--- once and boxes it once, theorem titles included. Metadata such as the
+--- document title is left alone: the template writes it before the
+--- definitions the box relies on.
 local function process_inline_code(doc)
   if not quarto.doc.is_format('typst') then
     return doc
   end
-
-  local code_filter = { Code = function(el) return process_typst_inline(el) end }
-  local title_filter = {
-    Code = function(el)
-      return pandoc.RawInline('typst', '`' .. el.text .. '`')
-    end,
-  }
-
-  local function walk_blocks(blocks)
-    local new_blocks = {}
-    for _, blk in ipairs(blocks) do
-      if blk.t == 'Div' then
-        if is_title_scaffold(blk) then
-          table.insert(new_blocks, blk:walk(title_filter))
-        else
-          blk.content = walk_blocks(blk.content)
-          table.insert(new_blocks, blk)
-        end
-      else
-        table.insert(new_blocks, blk:walk(code_filter))
-      end
-    end
-    return pandoc.Blocks(new_blocks)
-  end
-
-  doc.blocks = walk_blocks(doc.blocks)
+  doc.blocks = doc.blocks:walk({ Code = process_typst_inline })
   return doc
 end
 
